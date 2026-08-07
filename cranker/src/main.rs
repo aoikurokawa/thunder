@@ -9,19 +9,30 @@
 //!   3. Memo program:  the UTF-8 memo bytes
 //!
 //! It signs with the payer keypair and fires one such transaction per loop
-//! iteration ("cranks").
+//! iteration ("cranks"). Two modes:
+//!
+//!   * interval mode (default): send `--count` transactions spaced by
+//!     `--interval-ms`, confirming each unless `--skip-confirm`.
+//!   * `--every-slot`: subscribe to slot notifications over WebSocket and fire
+//!     one fire-and-forget transaction per slot (~2.5/s), forever.
 
 use std::{str::FromStr, thread, time::Duration};
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
-use solana_client::rpc_client::RpcClient;
+use solana_client::{
+    pubsub_client::PubsubClient, rpc_client::RpcClient, rpc_config::RpcSendTransactionConfig,
+};
 use solana_sdk::{
     commitment_config::CommitmentConfig,
+    hash::Hash,
     instruction::Instruction,
     pubkey::Pubkey,
     signature::Signature,
-    signer::{keypair::read_keypair_file, Signer},
+    signer::{
+        keypair::{read_keypair_file, Keypair},
+        Signer,
+    },
     transaction::Transaction,
 };
 
@@ -55,17 +66,31 @@ struct Args {
     #[arg(long, default_value_t = 1_000)]
     compute_unit_price: u64,
 
-    /// Number of transactions to send. 0 means run forever.
+    /// Number of transactions to send. 0 means run forever. (interval mode)
     #[arg(short = 'n', long, default_value_t = 5)]
     count: u64,
 
-    /// Delay between transactions, in milliseconds.
+    /// Delay between transactions, in milliseconds. (interval mode)
     #[arg(long, default_value_t = 1_000)]
     interval_ms: u64,
 
-    /// Fire-and-forget: don't wait for each transaction to confirm.
+    /// Fire-and-forget: don't wait for each transaction to confirm. (interval mode)
     #[arg(long)]
     skip_confirm: bool,
+
+    /// Send one transaction per slot via a WebSocket slot subscription.
+    /// Runs forever (Ctrl-C to stop) and ignores --count/--interval-ms.
+    #[arg(long)]
+    every_slot: bool,
+
+    /// WebSocket URL for --every-slot. Empty = derive from --url.
+    #[arg(long, default_value = "")]
+    ws_url: String,
+
+    /// In --every-slot mode, re-fetch the blockhash every N slots
+    /// (a blockhash stays valid for ~150 slots).
+    #[arg(long, default_value_t = 20)]
+    refresh_slots: u64,
 
     /// Request this many SOL from the faucet before cranking (devnet/testnet only).
     #[arg(long, default_value_t = 0.0)]
@@ -104,6 +129,15 @@ fn memo_ix(program: Pubkey, memo: &str) -> Instruction {
     }
 }
 
+/// Assemble the full 3-instruction transaction payload for a given memo.
+fn build_instructions(cb: Pubkey, program: Pubkey, args: &Args, memo: &str) -> Vec<Instruction> {
+    vec![
+        set_compute_unit_limit_ix(cb, args.compute_unit_limit),
+        set_compute_unit_price_ix(cb, args.compute_unit_price),
+        memo_ix(program, memo),
+    ]
+}
+
 /// The `?cluster=` suffix for explorer links, inferred from the RPC URL.
 fn explorer_cluster_query(url: &str) -> &'static str {
     if url.contains("devnet") {
@@ -124,6 +158,38 @@ fn expand_tilde(path: &str) -> String {
         }
     }
     path.to_string()
+}
+
+/// Derive a WebSocket URL from an RPC URL, following the Solana CLI convention:
+/// `http`→`ws`, `https`→`wss`, and if an explicit port is present the WebSocket
+/// port is the RPC port + 1 (used by local validators). Public endpoints such as
+/// `https://api.devnet.solana.com` carry no port and map to `wss://` on the same host.
+fn rpc_to_ws_url(url: &str) -> String {
+    let (scheme, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        ("wss://", rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        ("ws://", rest)
+    } else {
+        return url.to_string(); // already ws(s):// or a bare host
+    };
+
+    let (host_port, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+
+    let host_port = match host_port.rfind(':') {
+        Some(colon) => {
+            let (host, port) = (&host_port[..colon], &host_port[colon + 1..]);
+            match port.parse::<u16>() {
+                Ok(p) => format!("{host}:{}", p + 1),
+                Err(_) => host_port.to_string(),
+            }
+        }
+        None => host_port.to_string(),
+    };
+
+    format!("{scheme}{host_port}{path}")
 }
 
 fn main() -> Result<()> {
@@ -183,17 +249,28 @@ fn main() -> Result<()> {
     }
 
     println!();
+    if args.every_slot {
+        run_every_slot(&args, &client, &payer, program_id, compute_budget, cluster)
+    } else {
+        run_interval(&args, &client, &payer, program_id, compute_budget, cluster)
+    }
+}
+
+/// Interval mode: send `--count` transactions spaced by `--interval-ms`.
+fn run_interval(
+    args: &Args,
+    client: &RpcClient,
+    payer: &Keypair,
+    program_id: Pubkey,
+    compute_budget: Pubkey,
+    cluster: &str,
+) -> Result<()> {
     let mut sent = 0u64;
     let mut i = 0u64;
     loop {
         i += 1;
 
-        let instructions = vec![
-            set_compute_unit_limit_ix(compute_budget, args.compute_unit_limit),
-            set_compute_unit_price_ix(compute_budget, args.compute_unit_price),
-            memo_ix(program_id, &args.memo),
-        ];
-
+        let instructions = build_instructions(compute_budget, program_id, args, &args.memo);
         let result: Result<Signature> = (|| {
             let blockhash = client
                 .get_latest_blockhash()
@@ -201,7 +278,7 @@ fn main() -> Result<()> {
             let tx = Transaction::new_signed_with_payer(
                 &instructions,
                 Some(&payer.pubkey()),
-                &[&payer],
+                &[payer],
                 blockhash,
             );
             let sig = if args.skip_confirm {
@@ -229,5 +306,85 @@ fn main() -> Result<()> {
     }
 
     println!("\ndone: {sent}/{i} transaction(s) succeeded");
+    Ok(())
+}
+
+/// Every-slot mode: subscribe to slot notifications and fire one transaction per
+/// slot. Each memo gets a monotonically increasing `#seq` suffix so every
+/// transaction has a distinct signature (otherwise identical memos would dedupe
+/// to a single on-chain landing). Sends are fire-and-forget with preflight
+/// skipped to keep pace with ~400ms slots.
+fn run_every_slot(
+    args: &Args,
+    client: &RpcClient,
+    payer: &Keypair,
+    program_id: Pubkey,
+    compute_budget: Pubkey,
+    cluster: &str,
+) -> Result<()> {
+    let ws_url = if args.ws_url.is_empty() {
+        rpc_to_ws_url(&args.url)
+    } else {
+        args.ws_url.clone()
+    };
+
+    println!("every-slot mode");
+    println!("  ws           : {ws_url}");
+    println!("  memo suffix  : \"{} #<seq>\"  (nonce for uniqueness)", args.memo);
+    println!("  blockhash    : refreshed every {} slots", args.refresh_slots);
+    println!("\nsubscribing to slots (Ctrl-C to stop)...\n");
+
+    let (_subscription, receiver) = PubsubClient::slot_subscribe(&ws_url)
+        .map_err(|e| anyhow!("failed to subscribe to slots at {ws_url}: {e}"))?;
+
+    let send_config = RpcSendTransactionConfig {
+        skip_preflight: true,
+        ..Default::default()
+    };
+
+    let mut blockhash: Option<Hash> = None;
+    let mut last_refresh_slot = 0u64;
+    let mut seq = 0u64;
+    let mut sent = 0u64;
+
+    while let Ok(info) = receiver.recv() {
+        // Refresh the cached blockhash on the first slot and every N slots after.
+        if blockhash.is_none() || info.slot.saturating_sub(last_refresh_slot) >= args.refresh_slots {
+            match client.get_latest_blockhash() {
+                Ok(bh) => {
+                    blockhash = Some(bh);
+                    last_refresh_slot = info.slot;
+                }
+                Err(e) => {
+                    eprintln!("slot {}: blockhash refresh failed: {e}", info.slot);
+                    continue;
+                }
+            }
+        }
+        let bh = blockhash.expect("blockhash set above");
+
+        seq += 1;
+        let memo = format!("{} #{seq}", args.memo);
+        let instructions = build_instructions(compute_budget, program_id, args, &memo);
+        let tx = Transaction::new_signed_with_payer(
+            &instructions,
+            Some(&payer.pubkey()),
+            &[payer],
+            bh,
+        );
+
+        match client.send_transaction_with_config(&tx, send_config) {
+            Ok(sig) => {
+                sent += 1;
+                println!(
+                    "slot {} (#{seq}): https://explorer.solana.com/tx/{sig}{cluster}",
+                    info.slot
+                );
+            }
+            Err(e) => eprintln!("slot {} (#{seq}): send failed: {e}", info.slot),
+        }
+    }
+
+    println!("\nslot subscription closed. {sent} transaction(s) sent.");
     Ok(())
 }

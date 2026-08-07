@@ -1,18 +1,7 @@
-[package]
-name = "thunder"
-version = "0.1.0"
-edition = "2021"
+[workspace]
+members = ["cranker", "program"]
+resolver = "2"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
-
-[dependencies]
-bitflags = "2.4.2"
-etherparse = "0.14.2"
-nix = { version = "0.27.1", features = ["poll"] }
-tun-tap = "0.1.4"
-
-[lib]
-name = "thunder"
-
-[[bin]]
-name = "thunder"
+[workspace.dependencies]
+pinocchio = "0.11.2"
+pinocchio-log = "0.5.1"

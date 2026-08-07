@@ -1,0 +1,11 @@
+[package]
+name = "memo-program"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+pinocchio = { workspace = true }
+pinocchio-log = { workspace = true }

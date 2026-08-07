@@ -1,3 +1,8 @@
+// Pinocchio's entrypoint macros reference `target_os = "solana"`, which is not a
+// known cfg value on the host, so silence the resulting check-cfg lint. This has
+// no effect on the SBF build.
+#![allow(unexpected_cfgs)]
+
 //! A minimal Solana "memo" program written with [Pinocchio].
 //!
 //! It interprets its raw instruction data as a UTF-8 string and writes it to
